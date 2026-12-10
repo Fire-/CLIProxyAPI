@@ -385,3 +385,36 @@ priority service tier, got []interface {}{}" - the catalog it builds has no `ser
 for that model, which looks like upstream's fixture and registry drifting apart. It fails the
 same way on the clean v8.0.78 tag (checked in a worktree of the tag), so it is not ours; the
 suite there is 104 packages ok and this one failure.
+
+## Permission gap in the pinned base (v8.0.78)
+
+A fresh OAuth login writes its token file 0644, world-readable, while everything else in the
+runtime directory (`config.yaml`, `management-key.txt`, and anything the hub rewrites after a
+refresh) is 0600. The cause is `os.Create` in the token writers, which lands at 0666 minus the
+umask, and there is no chmod afterwards:
+
+  - `internal/auth/claude/token.go:89`
+  - `internal/auth/kimi/token.go:117`
+  - `internal/auth/vertex/vertex_credentials.go:69`
+  - `internal/auth/xai/token.go:52`
+
+The hub's own refresh path is already 0600 (`sdk/auth/filestore.go` writes with `0o600`), so a
+chmod after a login holds until the next login. Observed here on 2026-12-09, right after logging
+in the Claude Pro account.
+
+Upstream fixed the class in the v8.1.x line: those call sites now use
+`misc.WriteFileAtomic(path, data, 0o600)`, a helper added in `internal/misc/credentials.go` that
+also writes through a temp file and a rename, which removes the truncated-token-file risk on a
+crash mid-write. Checked by comparing the two revisions directly:
+
+```sh
+git diff v8.0.78 v8.1.20 -- internal/misc/credentials.go internal/auth/claude/token.go
+```
+
+So this needs no overlay patch of our own; it arrives with the next base move. Until then, check
+the mode after any login and tighten it:
+
+```sh
+chmod 600 ~/.cli-proxy-api/claude-*.json
+stat -f '%Sp %N' ~/.cli-proxy-api/claude-*.json
+```
