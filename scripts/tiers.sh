@@ -98,15 +98,17 @@ cmd_swap() {
 	mkdir -p "$DIST"
 	chmod 700 "$DIST"
 
-	# The first swap seeds current from the build legacy mode is serving, so it becomes bak.
+	# The first swap seeds bak straight from the build legacy mode is serving. Seeding it as
+	# current first and rotating it out a moment later let the daemon catch the seeded current
+	# and restart onto it, then restart again onto the new build: two restarts for one swap.
+	local seeded=""
 	if [[ ! -x "$DIST/current/cli-proxy-api" && -x "$LEGACY_BIN" ]]; then
 		rm -rf "$DIST/.seed"
 		mkdir -p "$DIST/.seed"
 		cp -p "$LEGACY_BIN" "$DIST/.seed/cli-proxy-api"
 		write_build_info "$DIST/.seed/cli-proxy-api" "$DIST/.seed" "$LEGACY_BIN (legacy mode, seeded by the first swap)"
 		snapshot_into "$DIST/.seed"
-		mv "$DIST/.seed" "$DIST/current"
-		echo "seeded current from $LEGACY_BIN"
+		seeded=1
 	fi
 
 	# Assemble off to the side, so the daemon never sees a half-copied current.
@@ -117,7 +119,11 @@ cmd_swap() {
 	write_build_info "$DIST/.staging/cli-proxy-api" "$DIST/.staging" "$bin"
 	[[ -n "$(info_of "$DIST/.staging/cli-proxy-api")" ]] || die "the staged copy does not run"
 
-	if [[ -x "$DIST/current/cli-proxy-api" ]]; then
+	if [[ -n "$seeded" ]]; then
+		rm -rf "$DIST/bak"
+		mv "$DIST/.seed" "$DIST/bak"
+		echo "seeded bak from $LEGACY_BIN"
+	elif [[ -x "$DIST/current/cli-proxy-api" ]]; then
 		# The config the outgoing build is running with right now.
 		snapshot_into "$DIST/current"
 		rm -rf "$DIST/bak"
