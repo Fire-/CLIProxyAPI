@@ -25,9 +25,9 @@ depends = ["fetch"]
 env = { GOCACHE = "{{config_root}}/.gocache", TMPDIR = "{{config_root}}/.gocache/tmp" }
 run = [
   "mkdir -p bin .gocache/tmp",
-  # Build beside the target, then move into place. The daemon watches bin/cli-proxy-api
-  # for mtime changes every 30s, so a binary caught half-written would fail its boot
-  # check and push the hub onto the fallback build for no reason.
+  # Build beside the target, then move into place. bin/ only holds a candidate once the
+  # tiers exist (candidate-test, then swap), but a daemon still in legacy mode watches
+  # bin/cli-proxy-api every 30s, and a binary caught half-written would fail its boot check.
   '''go build -ldflags "-X main.Version=$CLIPROXYAPI_BASE -X main.Commit=$(git rev-parse --short HEAD) -X main.BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o bin/cli-proxy-api.new ./cmd/server''',
   "mv -f bin/cli-proxy-api.new bin/cli-proxy-api",
   "go version -m bin/cli-proxy-api | head -2",
@@ -352,7 +352,9 @@ mise run rebuild-local
 mise run build
 
 echo
-echo "upgraded to $TARGET. The daemon picks the new build up on its next mtime check."
+echo "upgraded to $TARGET. bin/cli-proxy-api is a candidate, not live: run"
+echo "'mise run candidate-test', then 'mise run swap bin/cli-proxy-api' to promote it."
+echo "(Before the first swap a legacy-mode daemon serving this checkout's bin/ restarts onto it.)"
 echo "Push with:"
 # Every overlay moved, not just dev-infra: sync re-overlays all of them.
 for b in $(git branch --list 'overlay/*' --format='%(refname:short)'); do
@@ -414,13 +416,22 @@ description = "Start the proxy supervisor (detached, survives everything)"
 run = '''
 RUNTIME="${CLIPROXYAPI_HOME:-$HOME/.cli-proxy-api}"
 PID_FILE="$RUNTIME/daemon.pid"
+LABEL="${CLIPROXYAPI_LAUNCHD_LABEL:-dev.fire.cliproxyapi}"
+# Once the LaunchAgent is loaded, launchd owns the daemon: a detached second copy would fight
+# it for the PID file and the port.
+if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+  launchctl kickstart "gui/$(id -u)/$LABEL"
+  echo "Started via launchd ($LABEL). Logs: mise run daemon-log"
+  exit 0
+fi
 if [[ -f "$PID_FILE" ]]; then
   existing=$(cat "$PID_FILE" 2>/dev/null || echo "")
   is_live=0
   if [[ -n "$existing" ]] && kill -0 "$existing" 2>/dev/null; then
-    # A recycled PID must not block startup: only a running daemon counts as running.
+    # A recycled PID must not block startup: only a running daemon counts as running. The
+    # LaunchAgent runs the installed copy ($RUNTIME/daemon.sh), not scripts/daemon.sh.
     cmd=$(ps -p "$existing" -o command= 2>/dev/null | tr -d ' ')
-    if [[ -z "$cmd" || "$cmd" == *scripts/daemon.sh* ]]; then is_live=1; fi
+    if [[ -z "$cmd" || "$cmd" == *daemon.sh* ]]; then is_live=1; fi
   fi
   if ((is_live)); then
     echo "Daemon already running (PID $existing). Use 'mise run daemon-stop' first."
@@ -429,7 +440,7 @@ if [[ -f "$PID_FILE" ]]; then
   echo "Stale PID file found, removing"
   rm -f "$PID_FILE"
 fi
-if [[ ! -x "{{config_root}}/bin/cli-proxy-api" ]]; then
+if [[ ! -x "$RUNTIME/dist/current/cli-proxy-api" && ! -x "{{config_root}}/bin/cli-proxy-api" ]]; then
   echo "No binary at {{config_root}}/bin/cli-proxy-api - run 'mise run build' first."
   exit 1
 fi
@@ -463,9 +474,11 @@ if [[ ! -f "$PID_FILE" ]]; then
 fi
 pid=$(cat "$PID_FILE" 2>/dev/null || echo "")
 if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-  # A recycled PID must not be signalled: only kill what is still our daemon.
+  # A recycled PID must not be signalled: only kill what is still our daemon (scripts/daemon.sh,
+  # or the installed copy the LaunchAgent runs). A launchd daemon exits 0 on SIGTERM, and the
+  # job's KeepAlive only restarts unsuccessful exits, so it stays down until 'mise run daemon'.
   cmd=$(ps -p "$pid" -o command= 2>/dev/null | tr -d ' ')
-  if [[ -n "$cmd" && "$cmd" != *scripts/daemon.sh* ]]; then
+  if [[ -n "$cmd" && "$cmd" != *daemon.sh* ]]; then
     echo "PID $pid is not the daemon any more ($cmd); removing the stale PID file only."
     rm -f "$PID_FILE"
     exit 0
@@ -504,10 +517,19 @@ RUNTIME="${CLIPROXYAPI_HOME:-$HOME/.cli-proxy-api}"
 PID_FILE="$RUNTIME/daemon.pid"
 PORT="${CLIPROXYAPI_PORT:-8317}"
 SERVER_LOG="$RUNTIME/daemon.log.server"
+STATUS_FILE="$RUNTIME/daemon-status.json"
 if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
   echo "daemon: running (PID $(cat "$PID_FILE"))"
 else
   echo "daemon: not running (mise run daemon)"
+fi
+# What the daemon last wrote: healthy / probation / fallback / critical, the tier it serves,
+# and who supervises it (launchd or detached).
+if [[ -f "$STATUS_FILE" ]]; then
+  field() { sed -n "s/.*\"$1\": \"\{0,1\}\([^\",]*\).*/\1/p" "$STATUS_FILE" | head -1; }
+  echo "state:  $(field state) on tier '$(field tier)' ($(field supervisor), updated $(field updated_at))"
+  msg=$(field message); [[ -n "$msg" ]] && echo "        $msg"
+  until=$(field probation_until); [[ -n "$until" ]] && echo "        on probation until $until"
 fi
 pid=$(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -1 || true)
 if [[ -n "$pid" ]]; then
@@ -543,11 +565,67 @@ if [[ -n "$key" ]]; then
 else
   echo "hub: no management key at $RUNTIME/management-key.txt"
 fi
-if [[ -x "{{config_root}}/bin/cli-proxy-api.bak" ]]; then
-  echo "fallback build: {{config_root}}/bin/cli-proxy-api.bak"
+if [[ -x "$RUNTIME/dist/current/cli-proxy-api" ]]; then
+  for t in current bak stable; do
+    if [[ -x "$RUNTIME/dist/$t/cli-proxy-api" ]]; then
+      printf 'tier %-7s %s\n' "$t:" "$(head -1 "$RUNTIME/dist/$t/build-info" 2>/dev/null | sed 's/CLIProxyAPI Version: //')"
+    else
+      printf 'tier %-7s -\n' "$t:"
+    fi
+  done
+  [[ -f "$RUNTIME/daemon.rejected" ]] && echo "rejected build sha256: $(cat "$RUNTIME/daemon.rejected")"
+elif [[ -x "{{config_root}}/bin/cli-proxy-api.bak" ]]; then
+  echo "tiers: none yet (legacy mode); fallback build: {{config_root}}/bin/cli-proxy-api.bak"
 fi
 '''
 
+# ── Build tiers, candidate test, LaunchAgent ───────────────────────────────
+# Like the daemon tasks, these manage ~/.cli-proxy-api and the user's launchd domain, so they
+# are not sandboxed. See VENDOR.md, "Build tiers and promotion".
+[tasks.candidate-test]
+description = "Test a build side by side on :8318 against copies of the live config (default: bin/cli-proxy-api)"
+usage = 'arg "[binary]" default="bin/cli-proxy-api"'
+run = 'bash scripts/candidate-test.sh "${usage_binary:-bin/cli-proxy-api}"'
+
+[tasks.swap]
+description = "Promote a build that passed candidate-test to the current tier (current becomes bak)"
+usage = 'arg "<binary>"'
+run = 'bash scripts/tiers.sh swap "$usage_binary"'
+
+[tasks.swap-back]
+description = "Put the bak tier back as current (drops current)"
+run = "bash scripts/tiers.sh swap-back"
+
+[tasks.setup-stable]
+description = "Pin bak (default) or current as the stable last-resort tier"
+usage = 'arg "[tier]" default="bak"'
+run = 'bash scripts/tiers.sh setup-stable "${usage_tier:-bak}"'
+
+[tasks.tier-status]
+description = "Tiers, rejected build, and the daemon's status file"
+run = "bash scripts/tiers.sh status"
+
+[tasks.launchd-install]
+description = "Install or refresh the hub LaunchAgent; hands the running server over without a restart"
+run = "bash scripts/launchd-install.sh"
+
+[tasks.launchd-uninstall]
+description = "Unload and remove the hub LaunchAgent (stops the daemon and the server)"
+run = '''
+export CLIPROXYAPI_VENDOR_DIR="${CLIPROXYAPI_VENDOR_DIR:-$HOME/vendor/cliproxyapi}"
+bash scripts/launchd.sh uninstall launchd/dev.fire.cliproxyapi.plist
+'''
+
+[tasks.launchd-status]
+description = "Whether the hub LaunchAgent is installed, current with the repo, and loaded"
+run = '''
+export CLIPROXYAPI_VENDOR_DIR="${CLIPROXYAPI_VENDOR_DIR:-$HOME/vendor/cliproxyapi}"
+bash scripts/launchd.sh status launchd/dev.fire.cliproxyapi.plist
+'''
+
+[tasks.upgrade-check]
+description = "Weekly: upgrade to a new tag, candidate-test it, swap in a quiet window, push; last line is a summary"
+run = "bash scripts/upgrade-check.sh"
 [tasks.daemon-log]
 description = "Tail the daemon log"
 run = 'tail -f "${CLIPROXYAPI_HOME:-$HOME/.cli-proxy-api}/daemon.log"'

@@ -24,7 +24,7 @@ credits). Stock upstream supports both endpoints; no fork is required for that p
 ```
 origin          ← upstream router-for-me/CLIProxyAPI (never commit here)
 fork            ← git@github.com:Fire-/CLIProxyAPI.git
-v8.0.78         ← pinned release tag; the base every overlay is applied to
+v8.1.35         ← pinned release tag; the base every overlay is applied to
 ├── overlay/*   ← one topic each: dev-infra = tooling (tasks, docs), inflight = an internal/api patch
 └── local       ← integration branch: base tag + every overlay (merge commits ONLY)
 ```
@@ -84,7 +84,7 @@ mise run upgrade          # re-overlay onto that tag, move the pin, rebuild, bui
 `mise run upgrade` does, in order: re-overlay every `overlay/*` onto the new tag
 (`sync`), rewrite `CLIPROXYAPI_BASE` and commit that on `overlay/dev-infra`, rebuild
 `local`, then build. It refuses to run from any branch but `overlay/dev-infra`, and
-refuses to start with a dirty tree. Set `CLIPROXYAPI_TARGET_TAG=v8.0.78` to move to a
+refuses to start with a dirty tree. Set `CLIPROXYAPI_TARGET_TAG=<tag>` to move to a
 specific tag instead of the newest one.
 
 The tag it resolved is handed to `sync` rather than looked up again, so a release cut
@@ -99,7 +99,7 @@ overlay first: overlays that merge cleanly are re-overlaid, conflicting ones are
 completely untouched and listed. Resolve those by hand, one at a time:
 
 ```bash
-bash ~/code/git-overlay/git-overlay v8.0.78 overlay/<name>
+bash ~/code/git-overlay/git-overlay <tag> overlay/<name>
 # resolve the conflicts, then:
 git add <files> && bash ~/code/git-overlay/git-overlay --continue
 ```
@@ -117,6 +117,9 @@ branch itself, so a leftover one means the failure happened before that cleanup 
 Push after an upgrade with the commands `upgrade` prints when it finishes: one
 `git push fork overlay/<name>` per overlay, because `sync` moves all of them, plus
 `git push --force-with-lease fork local` (overlays fast-forward; `local` needs a lease).
+
+The build `upgrade` ends with is a **candidate**, not live: `candidate-test` it, then `swap` it
+(see "Build tiers and promotion"). `mise run upgrade-check` does all of that unattended.
 
 The build stamps itself with the base tag and short commit
 (`-ldflags -X main.Version=…`), so `mise run daemon-status` reports the build the
@@ -156,7 +159,14 @@ picks the change up through the overlay.
 | `mise run tui` | Terminal management UI |
 | `mise run login-codex` / `login-codex-device` / `login-claude` / `login-antigravity` | OAuth logins; credentials land in `CLIPROXYAPI_HOME` |
 | `mise run management-key` | Fresh random management key |
-| `mise run daemon` | Start the supervisor (`scripts/daemon.sh`, detached) |
+| `mise run daemon` | Start the supervisor: `launchctl kickstart` when the LaunchAgent is loaded, otherwise `scripts/daemon.sh` detached |
+| `mise run candidate-test [binary]` | Side-by-side test of a build on `:8318` against copies of the live config (default `bin/cli-proxy-api`); records a pass |
+| `mise run swap <binary>` | Promote a build that passed `candidate-test` to the `current` tier (`current` → `bak`) |
+| `mise run swap-back` | Put `bak` back as `current` |
+| `mise run setup-stable [bak\|current]` | Pin a tier as `stable`, the last fallback |
+| `mise run tier-status` | Tiers, rejected build, the daemon's status file |
+| `mise run launchd-install` / `launchd-uninstall` / `launchd-status` | The hub LaunchAgent (install hands the running server over without a restart) |
+| `mise run upgrade-check` | The weekly run: upgrade, candidate-test, swap in a quiet window, push; last line is a `hub-upgrade:` summary |
 | `mise run daemon-stop` | Stop the daemon and the proxy it supervises |
 | `mise run daemon-status` | Daemon, listener, running build, pooled-account count, in-flight requests |
 | `mise run inflight` | What the hub is serving right now (the number the idle gate reads) |
@@ -187,6 +197,11 @@ Runtime state lives outside the vendor tree, so it survives `rm -rf ~/vendor/cli
   auths/             <- OAuth credential JSON files, one per account
   logs/              <- set by upstream when file logging is enabled
   daemon.pid, daemon.log, daemon.log.server
+  daemon.sh          <- installed copy of scripts/daemon.sh; what the LaunchAgent runs
+  daemon-status.json <- the daemon's state, tier, build, and last message (rewritten on change)
+  daemon.rejected    <- sha256 of a build that failed boot or probation (never retried)
+  candidate-passes   <- sha256 of every build that passed candidate-test (swap reads it)
+  dist/{current,bak,stable}/  <- build tiers: cli-proxy-api, build-info, config.yaml snapshot
 ```
 
 Config shape we use:
@@ -248,8 +263,15 @@ edited directly. (t3code's VENDOR.md claims otherwise; that claim is about its o
 
 ### Runner (`scripts/daemon.sh`)
 
-`mise run daemon` starts a detached supervisor that keeps the proxy answering on
-`127.0.0.1:8317` for T3's Limits panel:
+The supervisor keeps the proxy answering on `127.0.0.1:8317` for T3's Limits panel. launchd
+runs it (see "LaunchAgent" below); `mise run daemon` still starts a detached copy when the
+agent is not installed.
+
+It has two modes. Until `dist/current` exists it runs in **legacy mode**, serving
+`bin/cli-proxy-api` from the checkout and falling back to `bin/cli-proxy-api.bak`, which is
+what the bullets below about `bin/` describe. Once the first `mise run swap` creates the tiers it
+serves `dist/` only and never looks at `bin/` again; see "Build tiers and promotion".
+
 
 - restarts the server on crash, with backoff capped at 120s; after
   `CLIPROXYAPI_FALLBACK_AFTER_CRASHES` (default 2) failed restarts of the current build it
@@ -335,8 +357,92 @@ Logs live in the runtime dir: `daemon.log` (supervisor) and `daemon.log.server` 
 truncated on each start). `mise run daemon-status` summarizes both, the running build, and the
 pooled-account count.
 
-Still missing: a launchd supervisor that owns this daemon's lifecycle at login, per the t3code
-plan (a supervisor which itself manages each tool's daemon).
+### Build tiers and promotion
+
+Modelled on t3code's dist tiers. A build reaches the live hub in three steps, and nothing a
+build or upgrade does is live by itself:
+
+1. **Build** (`mise run build`, or `upgrade`): `bin/cli-proxy-api` is only a candidate.
+2. **Candidate test** (`mise run candidate-test`): `scripts/candidate-test.sh` boots the build on
+   `:8318` against copies of the live config, keys, auth files and model catalog in a 0700 temp
+   dir, and checks boot, management API, account list, model list (including the 5.6 catalog
+   override and the `transcriber` alias), non-stream, stream, thinking, tool use on the Claude
+   and OpenAI surfaces, a graceful stop, that no copied credential changed, and that every
+   runtime file is 0600. A pass appends the binary's sha256 to `candidate-passes`. It costs a
+   few tiny requests on the pooled Claude account.
+3. **Swap** (`mise run swap <binary>`): `scripts/tiers.sh` refuses a binary whose sha256 never
+   passed (`CLIPROXYAPI_SWAP_UNTESTED=1` overrides), and refuses while the running daemon is not
+   the installed runtime copy, because an older daemon does not watch the tiers
+   (`CLIPROXYAPI_SWAP_FORCE=1` overrides). It assembles the new `current` in `dist/.staging`
+   and renames it into place; the old `current` becomes `bak`. The first swap seeds `bak` from
+   the legacy `bin/` build.
+
+**The token guard.** The candidate holds a copy of the live OAuth credentials, and a refresh
+rotates the refresh token, which would leave the live hub's copy dead. So `candidate-test`
+refuses to start (exit 3) unless every credential has more validity left than its provider's
+proactive refresh lead (`RefreshLead()` in `sdk/auth/*.go`; Claude is 4h of an 8h token at
+v8.1.35) plus 30 minutes. Run it in the first ~3.5h after the live hub refreshes.
+
+**Probation.** When `current` changes, the daemon waits for the idle gate, restarts onto it,
+and holds it on probation for `CLIPROXYAPI_PROBATION_SECS` (300s): health, `/v1/models`, and an
+8-token `claude-haiku-5-5` smoke request at the start and the end. Two failed probes
+(`CLIPROXYAPI_PROBATION_FAILS`) reject the build: its sha256 goes to `daemon.rejected`, a
+notification fires, and the daemon walks `bak` → `stable` until one passes its health check. A
+passed probation saves the live config as that tier's snapshot.
+
+**Config snapshots.** Newer builds rewrite `config.yaml` (v8.1.35 adds `server-id`). If a
+fallback tier will not boot on the live config, the daemon backs the live config up to
+`config.yaml.pre-<tier>-<timestamp>` and retries that tier on its own snapshot. In practice
+v8.0.78 boots fine on the v8.1.35 config (seen in the launchd rehearsal), so this is a backstop.
+
+The status file (`daemon-status.json`) carries `state` (`healthy`, `probation`, `fallback`,
+`critical`), the tier, its build, the supervisor, and the last message. Notifications go through
+`osascript`, or `CLIPROXYAPI_NOTIFY_CMD "<title>" "<message>"` when that is set. To undo a swap
+by hand: `mise run swap-back`. Pin a known-good build with `mise run setup-stable` after a swap
+passes probation.
+
+### LaunchAgent
+
+launchd is the supervisor; the daemon is its one job. The plist template and the hub's plist
+live in this overlay (`launchd/template.plist`, `launchd/dev.fire.cliproxyapi.plist`), and the
+installed copy in `~/Library/LaunchAgents` is **generated** from them by `scripts/launchd.sh`:
+never edit it, edit the repo copy and run `mise run launchd-install`. The plist holds
+`@NAME@` placeholders filled from the environment (`CLIPROXYAPI_HOME`,
+`CLIPROXYAPI_VENDOR_DIR`); an unset one stops the install. `scripts/launchd.sh` is
+tool-agnostic on purpose so t3code can carry the same template later.
+
+- `KeepAlive` is `SuccessfulExit=false`: a crash or SIGKILL restarts the daemon (after
+  `ThrottleInterval` 30s), but a clean stop (`mise run daemon-stop`, exit 0) stays stopped until
+  `mise run daemon` kickstarts it.
+- `AbandonProcessGroup` keeps launchd from killing the server when the daemon exits, and
+  `ExitTimeOut` 180 covers the 150s stop grace.
+- The agent runs the installed copy `~/.cli-proxy-api/daemon.sh`, not the checkout, so a
+  checkout switching branches never re-execs the live daemon. `launchd-install` (and
+  `upgrade-check`) refresh that copy; the daemon re-execs onto it and keeps the server.
+- `launchd-install` hands over with no downtime: it sends the running daemon SIGUSR1, which a
+  current daemon handles by exiting and leaving the server up (an older daemon dies on the
+  signal's default action, which skips its stop-the-server cleanup the same way), then loads the
+  job, and the new daemon adopts the server on the port.
+
+All of this was rehearsed under a separate label on `:8319` with copied config and no
+credentials: handover with the same server PID, re-exec on a script change, first swap and
+probation, `setup-stable`, a build that will not boot (rejected, fallback to `bak`), kill -9 of
+the daemon (launchd restarts it, the rejection holds), a build that fails probation with `bak`
+also broken (chain continues to a v8.0.78 `stable`), an untested swap refused, and uninstall.
+
+### Weekly upgrade check
+
+`mise run upgrade-check` (`scripts/upgrade-check.sh`) is what the Monday 10:00 scheduled run
+executes from the development checkout: fetch tags, stop if the pin is newest, `check-upstream`
+(stop on a conflict, which needs a hand merge), `upgrade`, `candidate-test` (exit 3 defers the
+run), then wait for `CLIPROXYAPI_QUIET_SECS` (120s) at zero in-flight, at most
+`CLIPROXYAPI_QUIET_MAX` (2h), install the daemon copy, swap, follow the status file through
+probation, and push the overlays and `local`. Its last line is one `hub-upgrade: ...` summary,
+which the scheduled run forwards to the supervisor thread.
+
+It only swaps once the tiers exist (the first swap is done by hand) and
+`CLIPROXYAPI_AUTO_SWAP` is not `0`. It also refuses to build at all while a legacy-mode hub
+serves this checkout's `bin/`, since that build would go live untested.
 
 ## Connecting T3 Code
 
@@ -354,7 +460,8 @@ with the hub's base URL and an `access.api-keys` entry — separate from usage r
 Build failures in code no overlay touches are upstream's. Fix only what our overlays
 break; anything else gets its own small overlay, with the user's approval first.
 
-`overlay/dev-infra` adds four files and modifies no upstream source. `overlay/inflight` adds
+`overlay/dev-infra` adds files only (`.mise.toml`, this file, `config.local.example.yaml`,
+`scripts/`, `launchd/`) and modifies no upstream source. `overlay/inflight` adds
 two (`internal/api/inflight.go` and `internal/api/inflight_test.go`) and edits four
 (`internal/api/server.go` for the gauge field, `server_routes.go` to wrap every proxy surface,
 and `server_management.go` / `server_management_v8.go` to report it). That is the whole
@@ -386,7 +493,7 @@ for that model, which looks like upstream's fixture and registry drifting apart.
 same way on the clean v8.0.78 tag (checked in a worktree of the tag), so it is not ours; the
 suite there is 104 packages ok and this one failure.
 
-## Permission gap in the pinned base (v8.0.78)
+## Permission gap in v8.0.78 (fixed by the v8.1.35 base)
 
 A fresh OAuth login writes its token file 0644, world-readable, while everything else in the
 runtime directory (`config.yaml`, `management-key.txt`, and anything the hub rewrites after a
@@ -411,10 +518,6 @@ crash mid-write. Checked by comparing the two revisions directly:
 git diff v8.0.78 v8.1.20 -- internal/misc/credentials.go internal/auth/claude/token.go
 ```
 
-So this needs no overlay patch of our own; it arrives with the next base move. Until then, check
-the mode after any login and tighten it:
-
-```sh
-chmod 600 ~/.cli-proxy-api/claude-*.json
-stat -f '%Sp %N' ~/.cli-proxy-api/claude-*.json
-```
+It arrived with the move to v8.1.35, so it needed no overlay patch. `candidate-test` checks that
+every file in the runtime dir is 0600, so a regression shows up before a swap. On a build older
+than v8.1.x, check the mode after any login: `stat -f '%Sp %N' ~/.cli-proxy-api/*.json`.
