@@ -124,16 +124,24 @@ trap cleanup EXIT
 
 cp "$RUNTIME_DIR/config.yaml" "$RUNTIME_DIR/management-key.txt" "$RUNTIME_DIR/client-key.txt" "$WORK/"
 for c in "${creds[@]}"; do cp -p "$RUNTIME_DIR/$c" "$WORK/"; done
-[[ -f "$RUNTIME_DIR/models-catalog.json" ]] && cp "$RUNTIME_DIR/models-catalog.json" "$WORK/"
+# The catalog is copied under a name without .json: the hub loads every *.json in the auth dir
+# (walked recursively) as an account, and v8.1.x lists a catalog there as an "unknown" login.
+catalog_src=$(sed -n 's/^  catalog:[[:space:]]*"\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' "$RUNTIME_DIR/config.yaml" | head -1)
+catalog_src="${catalog_src/#\~/$HOME}"
+if [[ -n "$catalog_src" && "$catalog_src" != http* && -f "$catalog_src" ]]; then
+	cp "$catalog_src" "$WORK/models-catalog"
+fi
 
 if ! python3 - "$WORK" "$PORT" <<'PY'; then
-import re, sys
+import os, re, sys
 work, port = sys.argv[1], sys.argv[2]
 path = f"{work}/config.yaml"
 text = open(path).read()
 text, n_port = re.subn(r"(?m)^(  port:\s*)\d+\s*$", rf"\g<1>{port}", text, count=1)
 text, n_auth = re.subn(r"(?m)^(  auth-dir:\s*).*$", rf'\g<1>"{work}"', text, count=1)
-text, n_cat = re.subn(r"(?m)^(  catalog:\s*).*$", rf'\g<1>"{work}/models-catalog.json"', text, count=1)
+n_cat = 0
+if os.path.exists(f"{work}/models-catalog"):
+    text, n_cat = re.subn(r"(?m)^(  catalog:\s*).*$", rf'\g<1>"{work}/models-catalog"', text, count=1)
 if n_port != 1 or n_auth != 1:
     sys.exit(f"could not rewrite server.port ({n_port}) / oauth.auth-dir ({n_auth}) in the copied config")
 open(path, "w").write(text)
@@ -182,6 +190,10 @@ post() { # post NAME CFG PATH BODY
 curl -s --max-time 5 -K "$WORK/curl-mgmt.cfg" "$BASE/v0/management/auth-files" -o "$WORK/auth-files.json"
 n=$(jget "$WORK/auth-files.json" 'len(d.get("files", d) if isinstance(d, dict) else d)')
 if [[ "${n:-0}" -ge 1 ]]; then ok "management auth-files" "$n account(s)"; else bad "management auth-files" "no accounts listed"; fi
+# Names and providers only: an entry that is not a login (a stray JSON in the auth dir) shows up here.
+info "accounts" "$(jget "$WORK/auth-files.json" '"; ".join("%s [%s/%s %s]" % (e.get("name") or e.get("id"), e.get("provider"), e.get("type"), e.get("status")) for e in (d.get("files", d) if isinstance(d, dict) else d))')"
+stray=$(jget "$WORK/auth-files.json" '" ".join(str(e.get("name") or e.get("id")) for e in (d.get("files", d) if isinstance(d, dict) else d) if (e.get("provider") or "unknown") == "unknown")')
+if [[ -z "$stray" ]]; then ok "auth-files lists only logins"; else bad "auth-files lists only logins" "not a login: $stray (move non-auth JSON out of the auth dir)"; fi
 
 curl -s --max-time 5 -K "$WORK/curl-mgmt.cfg" "$BASE/v0/management/inflight" -o "$WORK/inflight.json"
 if [[ -n "$(jget "$WORK/inflight.json" 'd["inflight"]')" ]]; then ok "inflight gauge" "$(cat "$WORK/inflight.json")"; else bad "inflight gauge" "$(head -c 200 "$WORK/inflight.json")"; fi

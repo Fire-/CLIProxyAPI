@@ -517,7 +517,7 @@ RUNTIME="${CLIPROXYAPI_HOME:-$HOME/.cli-proxy-api}"
 PID_FILE="$RUNTIME/daemon.pid"
 PORT="${CLIPROXYAPI_PORT:-8317}"
 SERVER_LOG="$RUNTIME/daemon.log.server"
-STATUS_FILE="$RUNTIME/daemon-status.json"
+STATUS_FILE="$RUNTIME/daemon.status"
 if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
   echo "daemon: running (PID $(cat "$PID_FILE"))"
 else

@@ -160,9 +160,9 @@ cmd_status() {
 	if [[ -f "$RUNTIME_DIR/daemon.rejected" ]]; then
 		echo "rejected build sha256: $(cat "$RUNTIME_DIR/daemon.rejected")"
 	fi
-	if [[ -f "$RUNTIME_DIR/daemon-status.json" ]]; then
+	if [[ -f "$RUNTIME_DIR/daemon.status" ]]; then
 		echo "daemon status:"
-		sed 's/^/  /' "$RUNTIME_DIR/daemon-status.json"
+		sed 's/^/  /' "$RUNTIME_DIR/daemon.status"
 	fi
 }
 

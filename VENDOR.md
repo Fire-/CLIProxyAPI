@@ -197,8 +197,9 @@ Runtime state lives outside the vendor tree, so it survives `rm -rf ~/vendor/cli
   auths/             <- OAuth credential JSON files, one per account
   logs/              <- set by upstream when file logging is enabled
   daemon.pid, daemon.log, daemon.log.server
+  models-catalog     <- model catalog override (models.catalog in config.yaml); no .json, see below
   daemon.sh          <- installed copy of scripts/daemon.sh; what the LaunchAgent runs
-  daemon-status.json <- the daemon's state, tier, build, and last message (rewritten on change)
+  daemon.status <- the daemon's state, tier, build, and last message (rewritten on change)
   daemon.rejected    <- sha256 of a build that failed boot or probation (never retried)
   candidate-passes   <- sha256 of every build that passed candidate-test (swap reads it)
   dist/{current,bak,stable}/  <- build tiers: cli-proxy-api, build-info, config.yaml snapshot
@@ -212,6 +213,13 @@ Config shape we use:
   T3 stores it server-side when you add the hub.
 - `oauth.auth-dir: ~/.cli-proxy-api` — where the OAuth logins write.
 - `observability.usage.usage-statistics-enabled: true` — keeps the usage queue live.
+
+**Gotcha: every `*.json` under the auth dir is an account.** The auth dir is this whole
+directory, and the hub walks it recursively, loading each `.json` file as a login (v8.0.78 did
+too; v8.1.35 also lists it in `auth-files` as provider `unknown`, so T3 would show it). Keep
+anything that is not a login out of it or give it another extension: that is why the catalog is
+`models-catalog` and the daemon's status file is `daemon.status`. `candidate-test` fails a build
+whose account list holds a non-login.
 
 `management.allow-remote` and `server.host` are normally set in the config file, but they are
 **not** config-file only, and treating them that way understates what the management key
@@ -395,7 +403,7 @@ fallback tier will not boot on the live config, the daemon backs the live config
 `config.yaml.pre-<tier>-<timestamp>` and retries that tier on its own snapshot. In practice
 v8.0.78 boots fine on the v8.1.35 config (seen in the launchd rehearsal), so this is a backstop.
 
-The status file (`daemon-status.json`) carries `state` (`healthy`, `probation`, `fallback`,
+The status file (`daemon.status`) carries `state` (`healthy`, `probation`, `fallback`,
 `critical`), the tier, its build, the supervisor, and the last message. Notifications go through
 `osascript`, or `CLIPROXYAPI_NOTIFY_CMD "<title>" "<message>"` when that is set. To undo a swap
 by hand: `mise run swap-back`. Pin a known-good build with `mise run setup-stable` after a swap

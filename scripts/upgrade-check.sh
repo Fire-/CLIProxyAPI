@@ -107,7 +107,7 @@ swapped_at=$(date +%s)
 outcome=""
 while ((SECONDS - started < QUIET_MAX + FOLLOW_MAX)); do
 	sleep 15
-	status=$(cat "$RUNTIME_DIR/daemon-status.json" 2>/dev/null || true)
+	status=$(cat "$RUNTIME_DIR/daemon.status" 2>/dev/null || true)
 	updated=$(printf '%s' "$status" | sed -n 's/.*"updated_at": "\([^"]*\)".*/\1/p')
 	updated_epoch=$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$updated" +%s 2>/dev/null || echo 0)
 	((updated_epoch >= swapped_at)) || continue
@@ -127,7 +127,7 @@ git push -q --force-with-lease fork local || pushed="push FAILED for local"
 
 case "$outcome" in
 healthy) summary "upgraded ${before:-?} -> $target; passed candidate-test and probation; branches $pushed" ;;
-fallback) summary "swapped to $target but it FAILED probation; the daemon fell back ($(sed -n 's/.*"message": "\(.*\)".*/\1/p' "$RUNTIME_DIR/daemon-status.json")); branches $pushed" ;;
+fallback) summary "swapped to $target but it FAILED probation; the daemon fell back ($(sed -n 's/.*"message": "\(.*\)".*/\1/p' "$RUNTIME_DIR/daemon.status")); branches $pushed" ;;
 critical) summary "swapped to $target and the hub is DOWN (no healthy tier); check 'mise run daemon-status' now" ;;
 *) summary "swapped to $target; the daemon has not reported a result within $((FOLLOW_MAX / 60)) min; check 'mise run daemon-status'" ;;
 esac

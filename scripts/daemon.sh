@@ -12,7 +12,7 @@
 #     config snapshot kept in its tier (the live config is backed up first)
 #   - remembers a rejected build by checksum, so a restart of this daemon does not retry it;
 #     the next swap clears that by replacing the build
-#   - writes what it is doing to daemon-status.json and raises a notification on fallback,
+#   - writes what it is doing to daemon.status and raises a notification on fallback,
 #     rejection, and a passed probation
 #   - re-execs itself when this script changes, adopting the live server
 #   - on SIGUSR1, exits and leaves the server running, so a successor (launchd, or a re-run of
@@ -47,7 +47,7 @@ CLIENT_KEY_FILE="$RUNTIME_DIR/client-key.txt"
 PID_FILE="$RUNTIME_DIR/daemon.pid"
 LOG_FILE="$RUNTIME_DIR/daemon.log"
 SERVER_LOG="$RUNTIME_DIR/daemon.log.server"
-STATUS_FILE="$RUNTIME_DIR/daemon-status.json"
+STATUS_FILE="$RUNTIME_DIR/daemon.status"
 REJECTED_FILE="$RUNTIME_DIR/daemon.rejected"
 PORT="${CLIPROXYAPI_PORT:-8317}"
 PROBE_HOST="127.0.0.1"
