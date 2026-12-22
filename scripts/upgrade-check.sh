@@ -26,6 +26,9 @@ QUIET_SECS="${CLIPROXYAPI_QUIET_SECS:-120}"
 QUIET_MAX="${CLIPROXYAPI_QUIET_MAX:-7200}"
 FOLLOW_MAX="${CLIPROXYAPI_FOLLOW_MAX:-2700}"
 export MISE_TRUSTED_CONFIG_PATHS="$REPO${MISE_TRUSTED_CONFIG_PATHS:+:$MISE_TRUSTED_CONFIG_PATHS}"
+# Unattended: a passphrase or host-key prompt, or a stalled connection, must fail the push
+# instead of hanging the run.
+export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4}"
 
 cd "$REPO" || exit 1
 summary() {
