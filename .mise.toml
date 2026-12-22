@@ -511,9 +511,14 @@ echo "Daemon stopped"
 '''
 
 [tasks.daemon-status]
-description = "Daemon, listener, running build, and pooled-account health at a glance"
+description = "Daemon, listener, running build, and pooled-account health; exit 0 ok, 1 down, 2 degraded"
 run = '''
 RUNTIME="${CLIPROXYAPI_HOME:-$HOME/.cli-proxy-api}"
+# Exit status is for scripts and alerts: 0 when the hub is serving normally (probation
+# included), 1 when it is down or unreachable, 2 when it serves but on a fallback tier.
+# Plain strings, not arrays: the array-length syntax opens a Tera comment tag in mise tasks.
+down=""
+degraded=""
 PID_FILE="$RUNTIME/daemon.pid"
 PORT="${CLIPROXYAPI_PORT:-8317}"
 SERVER_LOG="$RUNTIME/daemon.log.server"
@@ -522,6 +527,7 @@ if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null;
   echo "daemon: running (PID $(cat "$PID_FILE"))"
 else
   echo "daemon: not running (mise run daemon)"
+  down="$down; daemon not running"
 fi
 # What the daemon last wrote: healthy / probation / fallback / critical, the tier it serves,
 # and who supervises it (launchd or detached).
@@ -530,12 +536,17 @@ if [[ -f "$STATUS_FILE" ]]; then
   echo "state:  $(field state) on tier '$(field tier)' ($(field supervisor), updated $(field updated_at))"
   msg=$(field message); [[ -n "$msg" ]] && echo "        $msg"
   until=$(field probation_until); [[ -n "$until" ]] && echo "        on probation until $until"
+  case "$(field state)" in
+  critical) down="$down; daemon reports critical (no tier would serve)" ;;
+  fallback) degraded="$degraded; serving fallback tier '$(field tier)'" ;;
+  esac
 fi
 pid=$(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -1 || true)
 if [[ -n "$pid" ]]; then
   echo "server: listening on $PORT (PID $pid)"
 else
   echo "server: not listening on $PORT"
+  down="$down; nothing listening on $PORT"
 fi
 # The build the running server actually reports, which is not necessarily the one on
 # disk: the daemon restarts onto a new binary within ~30s of it landing.
@@ -553,6 +564,7 @@ if [[ -n "$key" ]]; then
     echo "hub: management API ok, $count pooled account(s)"
   else
     echo "hub: management API not answering"
+    down="$down; management API not answering"
   fi
   # What the daemon's idle gate reads before it restarts onto a new build.
   gauge=$(printf 'header = "Authorization: Bearer %s"\n' "$key" |
@@ -564,6 +576,7 @@ if [[ -n "$key" ]]; then
   fi
 else
   echo "hub: no management key at $RUNTIME/management-key.txt"
+  down="$down; no management key, health unknown"
 fi
 if [[ -x "$RUNTIME/dist/current/cli-proxy-api" ]]; then
   for t in current bak stable; do
@@ -573,10 +586,21 @@ if [[ -x "$RUNTIME/dist/current/cli-proxy-api" ]]; then
       printf 'tier %-7s -\n' "$t:"
     fi
   done
-  [[ -f "$RUNTIME/daemon.rejected" ]] && echo "rejected build sha256: $(cat "$RUNTIME/daemon.rejected")"
+  if [[ -f "$RUNTIME/daemon.rejected" ]]; then
+    echo "rejected build sha256: $(cat "$RUNTIME/daemon.rejected")"
+  fi
 elif [[ -x "{{config_root}}/bin/cli-proxy-api.bak" ]]; then
   echo "tiers: none yet (legacy mode); fallback build: {{config_root}}/bin/cli-proxy-api.bak"
 fi
+if [[ -n "$down" ]]; then
+  echo "status: DOWN - ${down#; }"
+  exit 1
+elif [[ -n "$degraded" ]]; then
+  echo "status: DEGRADED - ${degraded#; }"
+  exit 2
+fi
+echo "status: ok"
+exit 0
 '''
 
 # ── Build tiers, candidate test, LaunchAgent ───────────────────────────────

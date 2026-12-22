@@ -168,7 +168,7 @@ picks the change up through the overlay.
 | `mise run launchd-install` / `launchd-uninstall` / `launchd-status` | The hub LaunchAgent (install hands the running server over without a restart) |
 | `mise run upgrade-check` | The weekly run: upgrade, candidate-test, swap in a quiet window, push; last line is a `hub-upgrade:` summary |
 | `mise run daemon-stop` | Stop the daemon and the proxy it supervises |
-| `mise run daemon-status` | Daemon, listener, running build, pooled-account count, in-flight requests |
+| `mise run daemon-status` | Daemon, listener, running build, pooled-account count, in-flight requests, tiers; ends with a `status:` line and exits 0 ok (probation included), 1 down, 2 degraded (serving a fallback tier) |
 | `mise run inflight` | What the hub is serving right now (the number the idle gate reads) |
 | `mise run daemon-log` / `server-log` / `logs` | Tail the daemon log / server log / both |
 | `mise run clean` | Remove `bin/` and `.gocache/` |
