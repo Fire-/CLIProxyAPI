@@ -526,7 +526,7 @@ fi
 # What the daemon last wrote: healthy / probation / fallback / critical, the tier it serves,
 # and who supervises it (launchd or detached).
 if [[ -f "$STATUS_FILE" ]]; then
-  field() { sed -n "s/.*\"$1\": \"\{0,1\}\([^\",]*\).*/\1/p" "$STATUS_FILE" | head -1; }
+  field() { sed -n "s/.*\"$1\": \"\([^\"]*\)\".*/\1/p" "$STATUS_FILE" | head -1; }
   echo "state:  $(field state) on tier '$(field tier)' ($(field supervisor), updated $(field updated_at))"
   msg=$(field message); [[ -n "$msg" ]] && echo "        $msg"
   until=$(field probation_until); [[ -n "$until" ]] && echo "        on probation until $until"
