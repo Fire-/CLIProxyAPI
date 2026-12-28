@@ -6,7 +6,7 @@
 #   1. fetch tags; stop when the pin is already the newest tag
 #   2. `mise run check-upstream`; stop on an overlay conflict (that needs a hand merge)
 #   3. `mise run upgrade` (re-overlay, move the pin, rebuild local, build a candidate in bin/)
-#   4. scripts/candidate-test.sh on :8318; a token about to refresh defers the run
+#   4. scripts/candidate-test.sh on the first free port from :8319; a token about to refresh defers the run
 #   5. wait for a quiet hub (no in-flight requests for CLIPROXYAPI_QUIET_SECS, at most
 #      CLIPROXYAPI_QUIET_MAX), install the daemon script, swap, and follow the daemon through
 #      probation

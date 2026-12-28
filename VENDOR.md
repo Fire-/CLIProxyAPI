@@ -160,7 +160,7 @@ picks the change up through the overlay.
 | `mise run login-codex` / `login-codex-device` / `login-claude` / `login-antigravity` | OAuth logins; credentials land in `CLIPROXYAPI_HOME` |
 | `mise run management-key` | Fresh random management key |
 | `mise run daemon` | Start the supervisor: `launchctl kickstart` when the LaunchAgent is loaded, otherwise `scripts/daemon.sh` detached |
-| `mise run candidate-test [binary]` | Side-by-side test of a build on `:8318` against copies of the live config (default `bin/cli-proxy-api`); records a pass |
+| `mise run candidate-test [binary]` | Side-by-side test of a build on the first free port from `:8319` against copies of the live config (default `bin/cli-proxy-api`); records a pass |
 | `mise run swap <binary>` | Promote a build that passed `candidate-test` to the `current` tier (`current` → `bak`) |
 | `mise run swap-back` | Put `bak` back as `current` |
 | `mise run setup-stable [bak\|current]` | Pin a tier as `stable`, the last fallback |
@@ -372,7 +372,8 @@ build or upgrade does is live by itself:
 
 1. **Build** (`mise run build`, or `upgrade`): `bin/cli-proxy-api` is only a candidate.
 2. **Candidate test** (`mise run candidate-test`): `scripts/candidate-test.sh` boots the build on
-   `:8318` against copies of the live config, keys, auth files and model catalog in a 0700 temp
+   the first free port in `8319`-`8339` (never `8317`, the live hub, or `8318`, the local
+   Qwen4 server; `CLIPROXYAPI_CANDIDATE_PORT` pins one) against copies of the live config, keys, auth files and model catalog in a 0700 temp
    dir, and checks boot, management API, account list, model list (including the 5.6 catalog
    override and the `transcriber` alias), non-stream, stream, thinking, tool use on the Claude
    and OpenAI surfaces, a graceful stop, that no copied credential changed, and that every

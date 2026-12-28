@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Side-by-side test of a candidate CLIProxyAPI build, before it is promoted to the live tier.
 #
-# Runs the candidate on its own port (default 8318) against COPIES of the live config, auth
-# files, keys, and model catalog in a throwaway 0700 directory, sends a handful of real requests
-# through it, and reports PASS/FAIL per check. The live hub on 8317 is never touched.
+# Runs the candidate on the first free port in 8319-8339 (never 8317 or 8318; override with
+# CLIPROXYAPI_CANDIDATE_PORT) against COPIES of the live config, auth files, keys, and model
+# catalog in a throwaway 0700 directory, sends a handful of real requests through it, and
+# reports PASS/FAIL per check. The live hub on 8317 is never touched.
 #
 # The one way a side-by-side run can hurt the live hub is a token refresh: the candidate holds a
 # copy of the same OAuth credentials, and a refresh rotates the refresh token, which leaves the
@@ -20,9 +21,12 @@ set -uo pipefail
 VENDOR_DIR="${CLIPROXYAPI_VENDOR_DIR:-$HOME/vendor/cliproxyapi}"
 CANDIDATE="${1:-$VENDOR_DIR/bin/cli-proxy-api}"
 RUNTIME_DIR="${CLIPROXYAPI_HOME:-$HOME/.cli-proxy-api}"
-PORT="${CLIPROXYAPI_CANDIDATE_PORT:-8318}"
 MARGIN_MIN="${CLIPROXYAPI_CANDIDATE_MARGIN_MIN:-30}"
-BASE="http://127.0.0.1:$PORT"
+# 8317 is the live hub; 8318 is fire's local Qwen4 llama-server (qwen4-local), which other tools
+# depend on. Neither may be used even when free, so a stopped service is never shadowed.
+RESERVED_PORTS=" 8317 8318 "
+FIRST_PORT=8319
+LAST_PORT=8339
 
 pass=0
 fail=0
@@ -30,16 +34,36 @@ ok() { pass=$((pass + 1)); echo "PASS $1${2:+ - $2}"; }
 bad() { fail=$((fail + 1)); echo "FAIL $1${2:+ - $2}"; }
 info() { echo "INFO $1${2:+ - $2}"; }
 
+port_busy() { lsof -tiTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
+if [[ -n "${CLIPROXYAPI_CANDIDATE_PORT:-}" ]]; then
+	PORT="$CLIPROXYAPI_CANDIDATE_PORT"
+	if [[ "$RESERVED_PORTS" == *" $PORT "* ]]; then
+		echo "candidate-test: port $PORT is reserved (live hub or local model server); pick another"
+		exit 2
+	fi
+	if port_busy "$PORT"; then
+		echo "candidate-test: port $PORT (CLIPROXYAPI_CANDIDATE_PORT) is already in use"
+		exit 2
+	fi
+else
+	PORT=""
+	for p in $(seq "$FIRST_PORT" "$LAST_PORT"); do
+		port_busy "$p" || { PORT="$p"; break; }
+	done
+	if [[ -z "$PORT" ]]; then
+		echo "candidate-test: no free port in $FIRST_PORT-$LAST_PORT"
+		exit 2
+	fi
+fi
+BASE="http://127.0.0.1:$PORT"
+echo "candidate-test: using port $PORT"
+
 if [[ ! -x "$CANDIDATE" ]]; then
 	echo "candidate-test: no executable at $CANDIDATE"
 	exit 2
 fi
 # Checksummed before and after: `mise run swap` only promotes a binary whose checksum passed.
 candidate_sha=$(shasum -a 256 "$CANDIDATE" | cut -d' ' -f1)
-if lsof -tiTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-	echo "candidate-test: port $PORT is already in use"
-	exit 2
-fi
 for f in config.yaml management-key.txt client-key.txt; do
 	if [[ ! -f "$RUNTIME_DIR/$f" ]]; then
 		echo "candidate-test: missing $RUNTIME_DIR/$f"
@@ -175,6 +199,14 @@ version=$(grep -o 'CLIProxyAPI Version: [^,]*' "$WORK/server.log" | tail -1 | se
 if [[ -z "$up" ]]; then
 	bad "boot" "management API never answered 200 on $PORT"
 	tail -20 "$WORK/server.log" | sed 's/^/  log: /'
+	echo "candidate-test: 0 passed, 1 failed (${version:-unknown})"
+	exit 1
+fi
+# The port was free when picked, but something could have taken it before the candidate bound
+# it; then every check below would be testing that other process instead.
+owner=$(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -1)
+if [[ "$owner" != "$server_pid" ]]; then
+	bad "boot" "port $PORT is held by PID ${owner:-none}, not the candidate (PID $server_pid)"
 	echo "candidate-test: 0 passed, 1 failed (${version:-unknown})"
 	exit 1
 fi

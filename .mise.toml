@@ -607,7 +607,7 @@ exit 0
 # Like the daemon tasks, these manage ~/.cli-proxy-api and the user's launchd domain, so they
 # are not sandboxed. See VENDOR.md, "Build tiers and promotion".
 [tasks.candidate-test]
-description = "Test a build side by side on :8318 against copies of the live config (default: bin/cli-proxy-api)"
+description = "Test a build side by side on a free port (8319+) against copies of the live config (default: bin/cli-proxy-api)"
 usage = 'arg "[binary]" default="bin/cli-proxy-api"'
 run = 'bash scripts/candidate-test.sh "${usage_binary:-bin/cli-proxy-api}"'
 
